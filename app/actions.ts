@@ -7,6 +7,7 @@ import { pinyin } from "pinyin-pro";
 import { q, ensureSchema, userCount } from "@/lib/db";
 import { requireUser, startSession, endSession } from "@/lib/auth";
 import { cleanTranscript, sentences, examplesFor } from "@/lib/transcript";
+import { cleanHanzi, CLEAN_HANZI_SQL } from "@/lib/hanzi";
 import { parseLesson, type ParseInput, type ParseResult } from "@/lib/parse";
 
 const str = (f: FormData, k: string) => String(f.get(k) ?? "").trim();
@@ -104,14 +105,22 @@ export type SlideIn = { n: number; text: string };
 export type VocabIn = { hanzi: string; pinyin: string; meaning: string };
 export type LessonIn = { date: string; title: string; notes: string; slides: SlideIn[]; filename: string | null; vocab: VocabIn[] };
 
+/** Add a word unless it is already there, with or without a full stop at the end. */
+async function insertWord(lessonId: number | null, hanzi: string, py: string, meaning: string) {
+  await q(
+    `insert into vocab (lesson_id, hanzi, pinyin, meaning)
+     select $1::int, $2::text, $3::text, $4::text
+     where not exists (select 1 from vocab where ${CLEAN_HANZI_SQL} = $2::text)
+     on conflict (hanzi) do nothing`,
+    [lessonId, hanzi, py || autoPinyin(hanzi), meaning]
+  );
+}
+
 async function insertVocab(lessonId: number, vocab: VocabIn[]) {
   for (const v of vocab.slice(0, 500)) {
-    const hanzi = String(v.hanzi ?? "").trim();
+    const hanzi = cleanHanzi(String(v.hanzi ?? ""));
     if (!hanzi) continue;
-    await q(
-      "insert into vocab (lesson_id, hanzi, pinyin, meaning) values ($1,$2,$3,$4) on conflict (hanzi) do nothing",
-      [lessonId, hanzi, String(v.pinyin ?? "").trim() || autoPinyin(hanzi), String(v.meaning ?? "").trim()]
-    );
+    await insertWord(lessonId, hanzi, String(v.pinyin ?? "").trim(), String(v.meaning ?? "").trim());
   }
 }
 
@@ -185,20 +194,17 @@ export async function saveTranscript(f: FormData) {
 
 export async function addVocab(f: FormData) {
   await requireUser();
-  const hanzi = str(f, "hanzi");
+  const hanzi = cleanHanzi(str(f, "hanzi"));
   if (!hanzi) return;
   const lessonId = Number(f.get("lesson_id")) || null;
-  await q(
-    "insert into vocab (lesson_id, hanzi, pinyin, meaning) values ($1,$2,$3,$4) on conflict (hanzi) do nothing",
-    [lessonId, hanzi, str(f, "pinyin") || autoPinyin(hanzi), str(f, "meaning")]
-  );
+  await insertWord(lessonId, hanzi, str(f, "pinyin"), str(f, "meaning"));
   if (lessonId) await fillExamples(lessonId);
   refresh();
 }
 
 export async function updateVocab(f: FormData) {
   await requireUser();
-  const hanzi = str(f, "hanzi");
+  const hanzi = cleanHanzi(str(f, "hanzi"));
   if (!hanzi) return;
   try {
     await q("update vocab set hanzi = $1, pinyin = $2, meaning = $3, example = $4 where id = $5", [

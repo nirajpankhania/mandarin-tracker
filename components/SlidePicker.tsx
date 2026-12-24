@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { readPptx, type Slide } from "@/lib/pptx";
 import { parseSlides } from "@/app/actions";
+import { cleanHanzi } from "@/lib/hanzi";
 
 export type Candidate = { hanzi: string; pinyin: string; meaning: string; kind: "word" | "phrase" | "sentence"; keep: boolean };
 export type Picked = { slides: Slide[]; filename: string | null; candidates: Candidate[]; title: string; summary: string; via: string };
@@ -51,7 +52,7 @@ export function SlidePicker({ known, value, onChange }: { known: string[]; value
         onChange({ slides: stored, filename: file.name, candidates: [], title: "", summary: "", via: "" });
         return;
       }
-      const have = new Set(known);
+      const have = new Set(known.map(cleanHanzi));
       const fresh = res.items.filter((i) => !have.has(i.hanzi));
       setSkipped(res.items.length - fresh.length);
       onChange({ slides: stored, filename: file.name, candidates: fresh.map((i) => ({ ...i, keep: true })), title: res.title, summary: res.summary, via: res.via });

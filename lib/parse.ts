@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import AnthropicFoundry from "@anthropic-ai/foundry-sdk";
+import { cleanHanzi } from "./hanzi";
 
 export type ParsedItem = { hanzi: string; pinyin: string; meaning: string; kind: "word" | "phrase" | "sentence" };
 export type ParseInput = { n: number; text: string; image?: string }[]; // image: base64 JPEG for pages with no text
@@ -14,7 +15,7 @@ Return:
 - "title": a short English title for the lesson (use the slide deck's own title if it has one).
 - "summary": 1-3 plain sentences in English on what these slides cover, including any sentence patterns it teaches (for example "最近 + adjective").
 - "items": everything worth a flashcard, in the order it appears:
-  1. Every Chinese phrase and sentence shown on the slides, exactly as written, keeping its punctuation. kind is "phrase" for short expressions and "sentence" for full sentences or questions.
+  1. Every Chinese phrase and sentence shown on the slides, exactly as written, keeping its punctuation except a full stop at the end, which you leave off. kind is "phrase" for short expressions and "sentence" for full sentences or questions.
   2. After those, the individual building-block words used in them that a beginner should learn on their own (for example 最近, 忙, 但是). kind is "word". Leave out words that are already listed as a phrase.
 
 For every item:
@@ -46,6 +47,16 @@ const SCHEMA = {
   required: ["title", "summary", "items"],
 };
 
+// Claude's structured outputs need every object closed to extra fields
+const CLAUDE_SCHEMA = {
+  ...SCHEMA,
+  additionalProperties: false,
+  properties: {
+    ...SCHEMA.properties,
+    items: { type: "array", items: { ...SCHEMA.properties.items.items, additionalProperties: false } },
+  },
+};
+
 const HAN = /[㐀-鿿]/;
 
 const JSON_SHAPE =
@@ -61,7 +72,7 @@ function tidy(raw: string): Parsed {
   const seen = new Set<string>();
   const items: ParsedItem[] = [];
   for (const it of Array.isArray(out.items) ? out.items : []) {
-    const hanzi = String(it.hanzi ?? "").trim();
+    const hanzi = cleanHanzi(String(it.hanzi ?? ""));
     if (!hanzi || !HAN.test(hanzi) || seen.has(hanzi)) continue;
     seen.add(hanzi);
     const kind = it.kind === "word" || it.kind === "sentence" ? it.kind : "phrase";
@@ -105,10 +116,11 @@ function foundryEndpoint(): { baseURL: string; resource: null } | { resource: st
   return { resource: raw.replace(/\.services\.ai\.azure\.com.*$/i, ""), baseURL: null };
 }
 
-const FOUNDRY_CHUNK = 5; // slides per request
+const FOUNDRY_CHUNK = 3; // slides per request
+const FOUNDRY_BUDGET_MS = 150_000; // for all of Foundry, retries included, so Gemini still gets a turn within the page's 300 s
 
 /** One request to Claude for a run of slides. */
-async function foundryCall(client: AnthropicFoundry, slides: ParseInput): Promise<Parsed> {
+async function foundryCall(client: AnthropicFoundry, slides: ParseInput, signal: AbortSignal): Promise<Parsed> {
   const content: (
     | { type: "text"; text: string }
     | { type: "image"; source: { type: "base64"; media_type: "image/jpeg"; data: string } }
@@ -118,7 +130,20 @@ async function foundryCall(client: AnthropicFoundry, slides: ParseInput): Promis
     content.push({ type: "text", text: `Image of slide ${s.n}:` });
     content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: s.image } });
   }
-  const message = await client.messages.create({ model: FOUNDRY_MODEL, max_tokens: 8000, messages: [{ role: "user", content }] });
+  // The model's thinking counts towards max_tokens, so keep the effort low and the limit roomy:
+  // running out part-way leaves half a JSON object.
+  const message = await client.messages
+    .stream(
+      {
+        model: FOUNDRY_MODEL,
+        max_tokens: 32000,
+        output_config: { effort: "low", format: { type: "json_schema", schema: CLAUDE_SCHEMA } },
+        messages: [{ role: "user", content }],
+      },
+      { signal }
+    )
+    .finalMessage();
+  if (message.stop_reason !== "end_turn") throw new Error(`the reply stopped early (${message.stop_reason})`);
   return tidy(message.content.map((b) => (b.type === "text" ? b.text : "")).join(""));
 }
 
@@ -127,11 +152,12 @@ async function foundryCall(client: AnthropicFoundry, slides: ParseInput): Promis
  * all at once, and the answers are stitched back together in slide order.
  */
 async function viaFoundry(slides: ParseInput): Promise<Attempt> {
+  const signal = AbortSignal.timeout(FOUNDRY_BUDGET_MS);
   try {
-    const client = new AnthropicFoundry({ apiKey: process.env.ANTHROPIC_FOUNDRY_API_KEY, ...foundryEndpoint(), timeout: 120_000, maxRetries: 1 });
+    const client = new AnthropicFoundry({ apiKey: process.env.ANTHROPIC_FOUNDRY_API_KEY, ...foundryEndpoint(), timeout: FOUNDRY_BUDGET_MS, maxRetries: 1 });
     const chunks: ParseInput[] = [];
     for (let i = 0; i < slides.length; i += FOUNDRY_CHUNK) chunks.push(slides.slice(i, i + FOUNDRY_CHUNK));
-    const parts = await Promise.all(chunks.map((c) => foundryCall(client, c)));
+    const parts = await Promise.all(chunks.map((c) => foundryCall(client, c, signal)));
 
     const seen = new Set<string>();
     const items: ParsedItem[] = [];
@@ -150,7 +176,8 @@ async function viaFoundry(slides: ParseInput): Promise<Attempt> {
       data: { title: parts.find((p) => p.title)?.title ?? "", summary: parts.map((p) => p.summary).filter(Boolean).join(" "), items },
     };
   } catch (e) {
-    const { status, msg } = describe(e);
+    const { status, msg: raw } = describe(e);
+    const msg = signal.aborted ? `no complete answer within ${FOUNDRY_BUDGET_MS / 1000} seconds` : raw;
     console.error(`Foundry parse failed (${FOUNDRY_MODEL}):`, status, msg);
     return { ok: false, failures: [`Foundry ${FOUNDRY_MODEL}: ${e instanceof SyntaxError ? "reply was not valid JSON" : msg}`] };
   }
@@ -186,7 +213,10 @@ async function viaGemini(slides: ParseInput, deadline: number): Promise<Attempt 
     for (const v of variants) {
       const withThinking = v !== variants[variants.length - 1];
       try {
-        const interaction = await client.interactions.create({ model, input, ...v.extra });
+        const interaction = await client.interactions.create(
+          { model, input, ...v.extra },
+          { maxRetries: 0 } // by default a timeout is retried 4 times, which leaves no time for the next model
+        );
         return { ok: true, data: tidy(interaction.output_text ?? ""), model };
       } catch (e) {
         const { status, msg } = describe(e);
